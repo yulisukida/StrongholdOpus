@@ -1,0 +1,134 @@
+{
+  "InspectFrame": {
+    "recognition": "DirectHit",
+    "action": "Custom",
+    "custom_action": "InspectFrameAction"
+  },
+  "RecRound": {
+    "recognition": "OCR",
+    "roi": [
+      435,
+      14,
+      100,
+      42
+    ]
+  },
+  "RecPrepBanner": {
+    "recognition": "OCR",
+    "roi": [
+      555,
+      10,
+      175,
+      48
+    ]
+  },
+  "RecPrepReady": {
+    "recognition": "OCR",
+    "roi": [
+      1115,
+      85,
+      155,
+      55
+    ]
+  },
+  "RecUpgradeText": {
+    "recognition": "OCR",
+    "roi": [
+      0,
+      636,
+      507,
+      66
+    ]
+  },
+  "RecFactions": {
+    "recognition": "OCR",
+    "roi": [
+      300,
+      110,
+      680,
+      36
+    ]
+  },
+  "RecEnemyCount": {
+    "recognition": "OCR",
+    "roi": [
+      450,
+      10,
+      310,
+      52
+    ]
+  },
+  "RecShopRoman": {
+    "recognition": "OCR",
+    "roi": [
+      0,
+      500,
+      500,
+      200
+    ]
+  },
+  "RecOverlayTitle": {
+    "recognition": "OCR",
+    "roi": [
+      140,
+      15,
+      520,
+      75
+    ]
+  },
+  "RecShopLv1": {
+    "recognition": "TemplateMatch",
+    "template": "lv_1.png",
+    "threshold": 0.72,
+    "roi": [
+      0,
+      500,
+      500,
+      200
+    ]
+  },
+  "RecShopLv2": {
+    "recognition": "TemplateMatch",
+    "template": "lv_2.png",
+    "threshold": 0.72,
+    "roi": [
+      0,
+      500,
+      500,
+      200
+    ]
+  },
+  "RecShopLv3": {
+    "recognition": "TemplateMatch",
+    "template": "lv_3.png",
+    "threshold": 0.72,
+    "roi": [
+      0,
+      500,
+      500,
+      200
+    ]
+  },
+  "RecShopLv4": {
+    "recognition": "TemplateMatch",
+    "template": "lv_4.png",
+    "threshold": 0.72,
+    "roi": [
+      0,
+      500,
+      500,
+      200
+    ]
+  },
+  "RecShopLv5": {
+    "recognition": "TemplateMatch",
+    "template": "lv_5.png",
+    "threshold": 0.72,
+    "roi": [
+      0,
+      500,
+      500,
+      200
+    ]
+  }
+}

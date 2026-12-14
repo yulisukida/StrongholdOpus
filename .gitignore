@@ -1,0 +1,16 @@
+assets/
+debug/
+dist/
+build/
+__pycache__/
+*.pyc
+*.pyo
+*.exe
+*.zip
+*.bnk
+*.wem
+*.onnx
+stronghold_bridge_config.json
+stronghold_ocr_debug.png
+maa_resource/model/
+maa_resource/image/

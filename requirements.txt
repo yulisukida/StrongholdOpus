@@ -1,0 +1,8 @@
+maafw>=6.0.0
+opencv-python
+numpy
+mss
+pygetwindow
+pillow
+rapidocr-onnxruntime
+onnxruntime
