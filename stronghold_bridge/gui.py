@@ -16,6 +16,7 @@ from .ingest_server import IngestServer
 from .maa_engine import DEBUG_ROOT, DebugDrawRecorder, MaaStrongholdRecognizer, imread_unicode
 from .ocr_adapter import WindowCapturer
 from .player_client import AoE4PlayerClient
+from .remote_audio import RemoteAudioPlayer, list_playback_devices
 from .state_machine import (
     DirectorAction,
     Observation,
@@ -135,6 +136,8 @@ class StrongholdBridgeApp:
         self.cfg = BridgeConfig.load()
         self.engine_mgr = AoE4EngineManager(self.cfg.player_host, self.cfg.player_port)
         self.client = AoE4PlayerClient(self.cfg.player_host, self.cfg.player_port, dry_run=dry_run)
+        self.remote_player = RemoteAudioPlayer()
+        self.remote_player.set_volume(self.cfg.volume)
         self.director = StrongholdDirector(self.cfg)
         self.capturer = WindowCapturer()
         self.recognizer = MaaStrongholdRecognizer(self.cfg)
@@ -172,7 +175,10 @@ class StrongholdBridgeApp:
             self.ingest.start()
 
         if start_engine and self.cfg.auto_start_engine and not dry_run:
-            threading.Thread(target=self._boot_engine, daemon=True).start()
+            if self.cfg.engine_mode == "cloud":
+                threading.Thread(target=self._boot_cloud, daemon=True).start()
+            else:
+                threading.Thread(target=self._boot_engine, daemon=True).start()
 
         self._worker = threading.Thread(target=self._loop, daemon=True)
         self._worker.start()
@@ -182,13 +188,29 @@ class StrongholdBridgeApp:
     def _boot_engine(self):
         ok, msg = self.engine_mgr.ensure_started(self.cfg.audio_dir, self.cfg.wrapper_exe)
         self.ui_queue.put(("log", msg))
-        if ok:
-            try:
-                self.client.set_volume(self.cfg.volume)
-                devs = self.client.get_devices()
-                self.ui_queue.put(("devices", devs))
-            except Exception as exc:
-                self.ui_queue.put(("log", f"音频初始化提示: {exc}"))
+        if not ok:
+            self.ui_queue.put(("log", "提示：若未下载 assets，可点击上方「云端串流…」免下载直接听！"))
+            return
+        try:
+            self.client.set_volume(self.cfg.volume)
+            devs = self.client.get_devices()
+            self.ui_queue.put(("devices", devs))
+        except Exception as exc:
+            self.ui_queue.put(("log", f"音频初始化提示: {exc}"))
+
+    def _boot_cloud(self):
+        url = self.cfg.cloud_server_url.strip()
+        self.ui_queue.put(("log", f"正在连接云端串流服务器: {url} ..."))
+        try:
+            res = self.client.create_cloud_session(url)
+            self.client.configure_cloud(url, res["session_id"], res.get("stream_url", ""))
+            self.remote_player.set_volume(self.cfg.volume)
+            self.remote_player.start(self.client.cloud_stream_url)
+            devs = {"ok": True, "current": "default", "devices": list_playback_devices(), "lan": {"active": False, "url": ""}}
+            self.ui_queue.put(("devices", devs))
+            self.ui_queue.put(("log", f"云端串流已连接 (192kbps MP3, 会话 {res['session_id'][:8]})"))
+        except Exception as exc:
+            self.ui_queue.put(("log", f"云端串流连接失败: {exc}"))
 
     def _style_ttk(self):
         st = ttk.Style(self.r)
@@ -245,13 +267,14 @@ class StrongholdBridgeApp:
         top = tk.Frame(self.r, bg=BG)
         top.pack(fill="x", padx=20, pady=(12, 8))
         self._lbl(top, "♜  卫戍协议 · 帝国乐章 (MaaFW)", 20, GOLD, True).pack(side="left")
+        tab_bar = tk.Frame(top, bg=BG)
+        tab_bar.pack(side="right")
         self.tab_btns = []
         self.tab_frames = []
         for idx, name in enumerate(["实时联动", "阵营映射", "曲线与防抖", "MaaFW与Debug"]):
-            b = self._btn(top, name, lambda i=idx: self.select_tab(i), 12)
-            b.pack(side="right", padx=(6, 0))
+            b = self._btn(tab_bar, name, lambda i=idx: self.select_tab(i), 12)
+            b.pack(side="left", padx=(6, 0))
             self.tab_btns.append(b)
-        self.tab_btns.reverse()
 
     def _build_tabs(self):
         self.body = tk.Frame(self.r, bg=BG)
@@ -264,7 +287,10 @@ class StrongholdBridgeApp:
         for i, f in enumerate(self.tab_frames):
             f.pack_forget()
             b = self.tab_btns[i]
-            b.configure(bg=GOLD if i == idx else BUTTON, fg=BG if i == idx else TEXT)
+            if i == idx:
+                b.configure(bg=GOLD, fg=BG, activebackground=GOLD, activeforeground=BG)
+            else:
+                b.configure(bg=BUTTON, fg=TEXT, activebackground=ACTIVE, activeforeground=TEXT)
         self.tab_frames[idx].pack(fill="both", expand=True)
         if idx == 2:
             self.redraw_curve()
@@ -333,6 +359,7 @@ class StrongholdBridgeApp:
         self.lan_lbl = self._lbl(audio, "", 11, GREEN)
         self.lan_lbl.pack(side="left", padx=(6, 0))
         self._btn(audio, "选择 assets…", self._choose_audio_dir, 11).pack(side="right")
+        self._btn(audio, "☁ 云端串流…", self._open_cloud_dialog, 11).pack(side="right", padx=(0, 6))
 
         cards = tk.Frame(p, bg=BG)
         cards.pack(fill="x", pady=(0, 8))
@@ -581,6 +608,9 @@ class StrongholdBridgeApp:
         v = int(float(val))
         self.vol_lbl.configure(text=f"{v}%")
         self.cfg.volume = v
+        if self.client.cloud_mode:
+            self.remote_player.set_volume(v)
+            return
         try:
             self.client.set_volume(v)
         except Exception:
@@ -590,6 +620,9 @@ class StrongholdBridgeApp:
         idx = self.out_combo.current()
         if 0 <= idx < len(self._devices):
             d = self._devices[idx]
+            if self.client.cloud_mode:
+                self.remote_player.set_device(d.get("device_id"))
+                return
             try:
                 res = self.client.set_output(d["mode"], d.get("device_id", 0))
                 lan = res.get("lan", {})
@@ -597,6 +630,64 @@ class StrongholdBridgeApp:
                 self.lan_lbl.configure(text=self._lan_url)
             except Exception as exc:
                 self._log(f"切换输出设备失败: {exc}")
+
+    def _open_cloud_dialog(self):
+        dlg = tk.Toplevel(self.r)
+        dlg.title("云端串流 / 引擎模式设置")
+        dlg.configure(bg=BG)
+        dlg.geometry("500x260")
+        dlg.transient(self.r)
+        dlg.grab_set()
+
+        box = tk.Frame(dlg, bg=PANEL, padx=16, pady=14)
+        box.pack(fill="both", expand=True, padx=14, pady=14)
+        self._lbl(box, "选择音频引擎来源（云端模式无需下载 1.5GB assets）", 13, GOLD, True).pack(fill="x", pady=(0, 10))
+
+        mode_var = tk.StringVar(value=self.cfg.engine_mode)
+        rb_row = tk.Frame(box, bg=PANEL)
+        rb_row.pack(fill="x", pady=(0, 8))
+        for val, txt in [("local", "本地引擎 (assets)"), ("cloud", "云端串流服务器 (192kbps MP3)")]:
+            tk.Radiobutton(
+                rb_row, text=txt, variable=mode_var, value=val,
+                bg=PANEL, fg=TEXT, selectcolor=BUTTON, activebackground=PANEL, activeforeground=GOLD,
+                font=(FONT, -12),
+            ).pack(side="left", padx=(0, 14))
+
+        url_row = tk.Frame(box, bg=PANEL)
+        url_row.pack(fill="x", pady=(4, 8))
+        self._lbl(url_row, "服务器地址:", 12, MUTED).pack(side="left", padx=(0, 8))
+        url_var = tk.StringVar(value=self.cfg.cloud_server_url)
+        tk.Entry(url_row, textvariable=url_var, bg=BUTTON, fg=TEXT, insertbackground=GOLD, bd=0, font=(FONT, -12)).pack(side="left", fill="x", expand=True, ipady=4)
+
+        status_lbl = self._lbl(box, "", 11, GREEN)
+        status_lbl.pack(fill="x", pady=(2, 10))
+
+        def _test():
+            try:
+                h = self.client.cloud_health(url_var.get())
+                status_lbl.configure(text=f"在线正常 · 会话 {h.get('active_sessions', 0)}/{h.get('max_sessions', 4)} · {h.get('codec', '')}", fg=GREEN)
+            except Exception as exc:
+                status_lbl.configure(text=f"连接失败: {exc}", fg=WARN)
+
+        def _apply():
+            self.cfg.engine_mode = mode_var.get()
+            self.cfg.cloud_server_url = url_var.get().strip() or "http://35.220.132.245:8780"
+            self.cfg.save()
+            dlg.destroy()
+            self.remote_player.stop()
+            self.client.close_cloud_session()
+            if self.cfg.engine_mode == "cloud":
+                self.engine_mgr.stop()
+                threading.Thread(target=self._boot_cloud, daemon=True).start()
+            else:
+                self.client.configure_local(self.cfg.player_host, self.cfg.player_port)
+                threading.Thread(target=self._boot_engine, daemon=True).start()
+
+        btns = tk.Frame(box, bg=PANEL)
+        btns.pack(fill="x")
+        self._btn(btns, "测试服务器", _test, 11).pack(side="left")
+        self._btn(btns, "取消", dlg.destroy, 11).pack(side="right", padx=(6, 0))
+        self._btn(btns, "保存并连接", _apply, 11, primary=True).pack(side="right")
 
     def _choose_audio_dir(self):
         chosen = filedialog.askdirectory(parent=self.r, title="选择《帝国时代 IV》或 assets 目录")
@@ -846,6 +937,8 @@ class StrongholdBridgeApp:
 
     def close(self):
         self.stop_event.set()
+        self.remote_player.stop()
+        self.client.close_cloud_session()
         self.ingest.stop()
         self.engine_mgr.stop()
         self.r.destroy()

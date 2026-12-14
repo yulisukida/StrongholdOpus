@@ -14,11 +14,19 @@
 
 ---
 
-## 二、快速上手（零配置绿色版）
+## 二、快速上手（支持云端免下载串流 & 本地离线）
+
+### 方式 A：云端串流模式（无需下载 1.5GB `assets.zip`，推荐）
+
+1. 前往 **[Releases 页面](https://github.com/yulisukida/StrongholdOpus/releases)** 下载最新 **`StrongholdOpus.exe`**。
+2. 直接双击运行，点击音频条右侧的 **☁ 云端串流…**（位于「选择 assets…」左侧）。
+3. 选择 **云端串流服务器 (192kbps MP3)**，填入服务器地址（默认 `http://35.220.132.245:8780`），点击 **保存并连接** 即可直出本地声卡播放。
+
+### 方式 B：本地离线模式（零延迟）
 
 1. 前往本仓库的 **[Releases 页面](https://github.com/yulisukida/StrongholdOpus/releases)** 下载：
    - `StrongholdOpus.exe`（独立单文件程序）
-   - `assets.zip`（音频资源包；若你本机已安装 Steam 版《帝国时代 IV》，也可跳过下载，程序会自动探测本地游戏目录）
+   - `assets.zip`（在 `v1.0.0` 中提供；若你本机已安装 Steam 版《帝国时代 IV》，也可跳过下载，程序会自动探测本地游戏目录）
 2. 将 `assets.zip` 解压到 `StrongholdOpus.exe` **同级目录**，确保目录结构为：
    ```text
    StrongholdOpus.exe

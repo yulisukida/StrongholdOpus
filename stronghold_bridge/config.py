@@ -108,6 +108,8 @@ class BridgeConfig:
     rtpc_min_interval_sec: float = 0.4
 
     # Built-in AoE4 engine & audio
+    engine_mode: str = "local"
+    cloud_server_url: str = "http://35.220.132.245:8780"
     audio_dir: str = ""
     wrapper_exe: str = ""
     auto_start_engine: bool = True

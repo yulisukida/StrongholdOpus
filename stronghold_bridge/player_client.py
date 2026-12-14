@@ -1,7 +1,8 @@
 """HTTP client for the AoE4Music Wwise player (127.0.0.1:8765)."""
 
-from http.client import HTTPConnection
+from http.client import HTTPConnection, HTTPSConnection
 import json
+from urllib.parse import urlparse
 
 from .config import AOE4_CIVS, BUNDLE_DIR, ROOT_DIR
 
@@ -25,11 +26,85 @@ class AoE4PlayerClient:
         self.port = int(port)
         self.dry_run = dry_run
         self.history: list[tuple[str, dict]] = []
+        self.cloud_mode = False
+        self.cloud_base_url = ""
+        self.cloud_session_id = ""
+        self.cloud_stream_url = ""
+
+    def configure_local(self, host: str = "127.0.0.1", port: int = 8765) -> None:
+        self.cloud_mode = False
+        self.cloud_base_url = ""
+        self.cloud_session_id = ""
+        self.cloud_stream_url = ""
+        self.host = host
+        self.port = int(port)
+
+    def configure_cloud(self, base_url: str, session_id: str, stream_path: str = "") -> None:
+        base = base_url.strip().rstrip("/")
+        self.cloud_mode = True
+        self.cloud_base_url = base
+        self.cloud_session_id = session_id
+        self.cloud_stream_url = f"{base}{stream_path}" if stream_path.startswith("/") else f"{base}/api/s/{session_id}/stream.mp3"
+
+    @staticmethod
+    def _http_json(url: str, method: str = "GET", payload: dict | None = None, timeout: float = 6.0) -> dict:
+        u = urlparse(url)
+        cls = HTTPSConnection if u.scheme == "https" else HTTPConnection
+        port = u.port or (443 if u.scheme == "https" else 80)
+        conn = cls(u.hostname, port, timeout=timeout)
+        try:
+            headers = {"Host": u.netloc}
+            body = None
+            if method == "POST":
+                headers["Content-Type"] = "application/json"
+                body = json.dumps(payload or {}, allow_nan=False)
+            path = u.path + (f"?{u.query}" if u.query else "")
+            conn.request(method, path, body=body, headers=headers)
+            resp = conn.getresponse()
+            raw = resp.read()
+            data = json.loads(raw) if raw else {}
+            if resp.status != 200 or not data.get("ok"):
+                err = data.get("error") if isinstance(data, dict) else raw.decode("utf8", "ignore")
+                raise RuntimeError(f"{path} failed ({resp.status}): {err}")
+            return data
+        finally:
+            conn.close()
+
+    @classmethod
+    def cloud_health(cls, base_url: str) -> dict:
+        return cls._http_json(f"{base_url.strip().rstrip('/')}/api/health", "GET", timeout=5.0)
+
+    @classmethod
+    def create_cloud_session(cls, base_url: str) -> dict:
+        return cls._http_json(f"{base_url.strip().rstrip('/')}/api/session/create", "POST", {}, timeout=35.0)
+
+    def close_cloud_session(self) -> None:
+        if self.cloud_mode and self.cloud_base_url and self.cloud_session_id:
+            try:
+                self._http_json(
+                    f"{self.cloud_base_url}/api/s/{self.cloud_session_id}/close",
+                    "POST",
+                    {},
+                    timeout=4.0,
+                )
+            except Exception:
+                pass
+            self.cloud_session_id = ""
+            self.cloud_stream_url = ""
 
     def _request(self, method: str, path: str, payload: dict | None = None) -> dict:
         if self.dry_run:
             self.history.append((path, dict(payload or {})))
             return {"ok": True, "dry_run": True}
+        if self.cloud_mode:
+            if not self.cloud_session_id:
+                raise RuntimeError("Cloud session not connected")
+            return self._http_json(
+                f"{self.cloud_base_url}/api/s/{self.cloud_session_id}{path}",
+                method,
+                payload,
+                timeout=6.0,
+            )
         conn = HTTPConnection(self.host, self.port, timeout=2.0)
         try:
             headers = {"Host": f"{self.host}:{self.port}"}
