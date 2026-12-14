@@ -1,6 +1,7 @@
 """Multi-user isolated AoE4 cloud streaming gateway (max 4 concurrent sessions)."""
 
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
@@ -13,11 +14,29 @@ import time
 
 BASE_DIR = Path("/srv/minecraft-data/aoe4_music")
 WORKER_SCRIPT = Path(__file__).resolve().parent / "slot_worker.py"
+SESSION_LOG_PATH = BASE_DIR / "sessions.jsonl"
+BJT = timezone(timedelta(hours=8))
 MAX_SESSIONS = 4
 IDLE_NO_STREAM_SEC = 90.0
 IDLE_NO_CMD_SEC = 1200.0
 LISTEN_HOST = "0.0.0.0"
 LISTEN_PORT = 8780
+_LOG_LOCK = threading.Lock()
+
+
+def _fmt_bjt(ts: float) -> str:
+    return datetime.fromtimestamp(ts, tz=BJT).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _write_session_log(entry: dict, summary: str) -> None:
+    line = json.dumps(entry, ensure_ascii=False) + "\n"
+    with _LOG_LOCK:
+        try:
+            with SESSION_LOG_PATH.open("a", encoding="utf8") as f:
+                f.write(line)
+        except OSError:
+            pass
+    print(summary, flush=True)
 
 
 @dataclass
@@ -30,6 +49,9 @@ class SessionSlot:
     last_cmd_at: float = 0.0
     last_stream_at: float = 0.0
     active_streams: int = 0
+    client_ip: str = ""
+    started_wall: float = 0.0
+    stream_bytes: int = 0
 
 
 class GatewayManager:
@@ -41,7 +63,7 @@ class GatewayManager:
         with self.lock:
             return sum(1 for s in self.slots if s.session_id is not None)
 
-    def create_session(self) -> tuple[bool, dict]:
+    def create_session(self, client_ip: str = "") -> tuple[bool, dict]:
         with self.lock:
             free = next((s for s in self.slots if s.session_id is None), None)
             if free is None:
@@ -65,6 +87,7 @@ class GatewayManager:
                 stderr=subprocess.DEVNULL,
             )
             now = time.monotonic()
+            wall_now = time.time()
             free.session_id = sid
             free.proc = proc
             free.sock_path = sock_path
@@ -72,17 +95,31 @@ class GatewayManager:
             free.last_cmd_at = now
             free.last_stream_at = now
             free.active_streams = 0
+            free.client_ip = client_ip
+            free.started_wall = wall_now
+            free.stream_bytes = 0
 
         # Wait outside lock for Unix socket readiness
         deadline = time.monotonic() + 30.0
         while time.monotonic() < deadline:
             if proc.poll() is not None:
-                self.close_session(sid)
+                self.close_session(sid, reason="startup_failed")
                 return False, {"ok": False, "error": "云端引擎实例启动失败"}
             if sock_path.exists():
                 try:
                     st, _ = self._unix_request(sock_path, "GET", "/cmd/devices", None)
                     if st == 200:
+                        start_str = _fmt_bjt(wall_now)
+                        _write_session_log(
+                            {
+                                "event": "open",
+                                "ip": client_ip,
+                                "session_id": sid,
+                                "slot": free.slot_id,
+                                "start_time": start_str,
+                            },
+                            f"[SESSION OPEN] ip={client_ip} sid={sid} slot={free.slot_id} start={start_str}",
+                        )
                         return True, {
                             "ok": True,
                             "session_id": sid,
@@ -94,24 +131,31 @@ class GatewayManager:
                     pass
             time.sleep(0.25)
 
-        self.close_session(sid)
+        self.close_session(sid, reason="startup_timeout")
         return False, {"ok": False, "error": "云端引擎实例启动超时"}
 
     def get_slot(self, sid: str) -> SessionSlot | None:
         with self.lock:
             return next((s for s in self.slots if s.session_id == sid), None)
 
-    def close_session(self, sid: str) -> bool:
+    def close_session(self, sid: str, reason: str = "client_close") -> bool:
         with self.lock:
             slot = next((s for s in self.slots if s.session_id == sid), None)
             if slot is None:
                 return False
             proc = slot.proc
             sock_path = slot.sock_path
+            client_ip = slot.client_ip
+            slot_id = slot.slot_id
+            started_wall = slot.started_wall
+            stream_bytes = slot.stream_bytes
             slot.session_id = None
             slot.proc = None
             slot.sock_path = None
             slot.active_streams = 0
+            slot.client_ip = ""
+            slot.started_wall = 0.0
+            slot.stream_bytes = 0
         if proc is not None and proc.poll() is None:
             proc.terminate()
             try:
@@ -123,23 +167,42 @@ class GatewayManager:
                 sock_path.unlink()
             except OSError:
                 pass
+        end_wall = time.time()
+        dur_sec = round(max(0.0, end_wall - started_wall), 1) if started_wall else 0.0
+        stream_mb = round(stream_bytes / (1024 * 1024), 2)
+        start_str = _fmt_bjt(started_wall) if started_wall else ""
+        end_str = _fmt_bjt(end_wall)
+        _write_session_log(
+            {
+                "event": "close",
+                "ip": client_ip,
+                "session_id": sid,
+                "slot": slot_id,
+                "start_time": start_str,
+                "end_time": end_str,
+                "duration_sec": dur_sec,
+                "stream_mb": stream_mb,
+                "reason": reason,
+            },
+            f"[SESSION CLOSE] ip={client_ip} sid={sid} slot={slot_id} start={start_str} end={end_str} dur={dur_sec}s mb={stream_mb} reason={reason}",
+        )
         return True
 
     def reap_idle(self) -> None:
         now = time.monotonic()
-        to_close = []
+        to_close: list[tuple[str, str]] = []
         with self.lock:
             for s in self.slots:
                 if s.session_id is None:
                     continue
                 if s.proc is not None and s.proc.poll() is not None:
-                    to_close.append(s.session_id)
+                    to_close.append((s.session_id, "reap_proc_exit"))
                 elif s.active_streams == 0 and (now - max(s.created_at, s.last_stream_at)) > IDLE_NO_STREAM_SEC:
-                    to_close.append(s.session_id)
+                    to_close.append((s.session_id, "reap_no_stream"))
                 elif (now - s.last_cmd_at) > IDLE_NO_CMD_SEC:
-                    to_close.append(s.session_id)
-        for sid in to_close:
-            self.close_session(sid)
+                    to_close.append((s.session_id, "reap_idle_cmd"))
+        for sid, reason in to_close:
+            self.close_session(sid, reason=reason)
 
     @staticmethod
     def _unix_request(sock_path: Path, method: str, path: str, body: bytes | None) -> tuple[int, bytes]:
@@ -185,7 +248,9 @@ class GatewayHandler(BaseHTTPRequestHandler):
         self.send_response(code)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(data)))
+        self.send_header("Connection", "close")
         self.end_headers()
+        self.close_connection = True
         self.wfile.write(data)
 
     def do_GET(self):
@@ -222,7 +287,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         if self.path == "/api/session/create":
-            ok, res = MANAGER.create_session()
+            ok, res = MANAGER.create_session(client_ip=self.client_address[0])
             self._send_json(200 if ok else 503, res)
             return
 
@@ -271,6 +336,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
             self.end_headers()
             self.close_connection = True
             if initial:
+                slot.stream_bytes += len(initial)
                 self.wfile.write(initial)
                 self.wfile.flush()
             while True:
@@ -278,6 +344,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
                 if not chunk:
                     break
                 slot.last_stream_at = time.monotonic()
+                slot.stream_bytes += len(chunk)
                 self.wfile.write(chunk)
                 self.wfile.flush()
         except (BrokenPipeError, ConnectionResetError, OSError, RuntimeError):
