@@ -49,7 +49,7 @@ class SlotWorker:
                 "-n",
                 "10",
                 wine_bin,
-                str(self.bin_dir / "wwise_wrapper.exe"),
+                str(self.bin_dir / "wwise_cloud_wrapper.exe"),
                 str(self.assets_dir),
                 "--desktop",
             ],
@@ -162,7 +162,6 @@ def make_handler(worker: SlotWorker):
 
         def _stream_mp3(self):
             import threading
-            import urllib.request
 
             ff = subprocess.Popen(
                 [
@@ -176,22 +175,18 @@ def make_handler(worker: SlotWorker):
                     "+nobuffer",
                     "-flags",
                     "+low_delay",
-                    "-probesize",
-                    "4096",
-                    "-analyzeduration",
-                    "0",
                     "-f",
-                    "flac",
+                    "s16le",
+                    "-ar",
+                    "48000",
+                    "-ac",
+                    "2",
                     "-i",
                     "pipe:0",
                     "-c:a",
                     "libmp3lame",
                     "-b:a",
                     "192k",
-                    "-ar",
-                    "48000",
-                    "-ac",
-                    "2",
                     "-flush_packets",
                     "1",
                     "-f",
@@ -201,21 +196,29 @@ def make_handler(worker: SlotWorker):
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
+                bufsize=0,
             )
             stop_feed = threading.Event()
 
             def _feed():
+                pcm_sock = None
                 try:
-                    with urllib.request.urlopen("http://127.0.0.1:8766/audio.flac", timeout=10) as resp:
-                        while not stop_feed.is_set():
-                            chunk = resp.read(4096)
-                            if not chunk:
-                                break
-                            ff.stdin.write(chunk)
-                            ff.stdin.flush()
+                    pcm_sock = socket.create_connection(("127.0.0.1", 8766), timeout=5.0)
+                    pcm_sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                    while not stop_feed.is_set():
+                        chunk = pcm_sock.recv(8192)
+                        if not chunk:
+                            break
+                        ff.stdin.write(chunk)
+                        ff.stdin.flush()
                 except Exception:
                     pass
                 finally:
+                    if pcm_sock is not None:
+                        try:
+                            pcm_sock.close()
+                        except Exception:
+                            pass
                     try:
                         ff.stdin.close()
                     except Exception:
