@@ -1,12 +1,11 @@
 """Built-in Windows audio player for live cloud HTTP MP3 streams using miniaudio."""
 
-import array
-import collections
 import threading
 import time
 import urllib.request
 
 import miniaudio
+import numpy as np
 
 
 def list_playback_devices() -> list[dict]:
@@ -105,10 +104,15 @@ class RemoteAudioPlayer:
         self._device_id = None
         self._volume_gain: float = 0.75
         self._frames_played: int = 0
+        self._last_rms: float = 0.0
 
     @property
     def frames_played(self) -> int:
         return self._frames_played
+
+    @property
+    def last_rms(self) -> float:
+        return self._last_rms
 
     def set_volume(self, volume_pct: int) -> None:
         self._volume_gain = max(0.0, min(1.5, float(volume_pct) / 100.0))
@@ -133,7 +137,10 @@ class RemoteAudioPlayer:
             threading.Thread(target=self._start_playback_when_ready, args=(src, self._device_id, self._stop_event), daemon=True).start()
 
     def _start_playback_when_ready(self, src: _HttpByteQueue, device_id, stop_evt: threading.Event) -> None:
-        if not src.wait_ready(2048, timeout=60.0) or stop_evt.is_set():
+        while not stop_evt.is_set():
+            if src.wait_ready(2048, timeout=1.0):
+                break
+        if stop_evt.is_set():
             return
         dev = miniaudio.PlaybackDevice(
             output_format=miniaudio.SampleFormat.SIGNED16,
@@ -150,6 +157,7 @@ class RemoteAudioPlayer:
         def _pcm_stream():
             stream = miniaudio.stream_any(
                 src,
+                source_format=miniaudio.FileFormat.MP3,
                 output_format=miniaudio.SampleFormat.SIGNED16,
                 nchannels=2,
                 sample_rate=48000,
@@ -160,20 +168,20 @@ class RemoteAudioPlayer:
                     pcm = stream.send(req_frames)
                 except StopIteration:
                     break
+                except Exception:
+                    req_frames = yield b""
+                    continue
+                samples = np.frombuffer(pcm, dtype=np.int16)
+                n_samples = len(samples)
+                if n_samples > 0:
+                    self._frames_played += n_samples // 2
+                    self._last_rms = float(np.sqrt(np.mean(samples.astype(np.float32) ** 2)))
                 gain = self._volume_gain
-                if abs(gain - 1.0) > 1e-3 and pcm:
-                    arr = array.array("h")
-                    arr.frombytes(pcm)
-                    for i in range(len(arr)):
-                        v = int(arr[i] * gain)
-                        if v > 32767:
-                            v = 32767
-                        elif v < -32768:
-                            v = -32768
-                        arr[i] = v
-                    pcm = arr.tobytes()
-                self._frames_played += len(pcm) // 4
-                req_frames = yield pcm
+                if abs(gain - 1.0) > 1e-3 and n_samples > 0:
+                    out = np.clip(samples.astype(np.float32) * gain, -32768.0, 32767.0).astype(np.int16).tobytes()
+                    req_frames = yield out
+                else:
+                    req_frames = yield pcm
 
         gen = _pcm_stream()
         next(gen)

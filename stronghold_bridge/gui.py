@@ -208,6 +208,7 @@ class StrongholdBridgeApp:
             self.remote_player.start(self.client.cloud_stream_url)
             devs = {"ok": True, "current": "default", "devices": list_playback_devices(), "lan": {"active": False, "url": ""}}
             self.ui_queue.put(("devices", devs))
+            self.ui_queue.put(("health", (True, self.recognizer.find_window_hwnd(self.cfg.window_title) is not None)))
             self.ui_queue.put(("log", f"云端串流已连接 (192kbps MP3, 会话 {res['session_id'][:8]})"))
         except Exception as exc:
             self.ui_queue.put(("log", f"云端串流连接失败: {exc}"))
@@ -883,7 +884,11 @@ class StrongholdBridgeApp:
                 break
             if kind == "health":
                 p_ok, w_ok = payload
-                mode_lbl = {"managed": "内置引擎", "external": "外部端口", "none": "未连接"}.get(self.engine_mgr.mode, "未连接")
+                mode_lbl = (
+                    "云端串流"
+                    if self.client.cloud_mode
+                    else {"managed": "内置引擎", "external": "外部端口", "none": "未连接"}.get(self.engine_mgr.mode, "未连接")
+                )
                 self.badge_player.configure(
                     text=f"引擎: {mode_lbl}" if p_ok else "引擎: 未连接",
                     fg=GREEN if p_ok else WARN,
