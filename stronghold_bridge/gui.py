@@ -9,14 +9,16 @@ import threading
 import time
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
+import webbrowser
 
-from .config import AOE4_CIVS, BUNDLE_DIR, BridgeConfig, DEFAULT_FACTION_MAP, FACTIONS
+from .config import AOE4_CIVS, APP_VERSION, BUNDLE_DIR, BridgeConfig, DEFAULT_FACTION_MAP, FACTIONS, TELEMETRY_SERVER_URL
 from .engine_manager import AoE4EngineManager, normalize_audio_dir
 from .ingest_server import IngestServer
 from .maa_engine import DEBUG_ROOT, DebugDrawRecorder, MaaStrongholdRecognizer, imread_unicode
 from .ocr_adapter import WindowCapturer
 from .player_client import AoE4PlayerClient
 from .remote_audio import RemoteAudioPlayer, list_playback_devices
+from .telemetry import TelemetryReporter, check_for_update
 from .state_machine import (
     DirectorAction,
     Observation,
@@ -160,7 +162,7 @@ class StrongholdBridgeApp:
         self._devices = [{"id": "default", "mode": "default", "device_id": 0, "is_default": True}]
         self._lan_url = ""
 
-        self.r.title("帝国乐章 · 卫戍协议独立联动播放器 (MaaFramework)")
+        self.r.title(f"帝国乐章 · 卫戍协议独立联动播放器 v{APP_VERSION} (MaaFramework)")
         self.r.configure(bg=BG)
         self.r.geometry("1100x800")
         self.r.minsize(980, 720)
@@ -185,6 +187,16 @@ class StrongholdBridgeApp:
                 threading.Thread(target=self._boot_cloud, daemon=True).start()
             else:
                 threading.Thread(target=self._boot_engine, daemon=True).start()
+
+        self.telemetry = TelemetryReporter(
+            self.cfg.cloud_server_url or TELEMETRY_SERVER_URL,
+            self.cfg.client_id,
+            APP_VERSION,
+            self._telemetry_state,
+        )
+        if not dry_run:
+            self.telemetry.start()
+            threading.Thread(target=self._check_update_bg, daemon=True).start()
 
         self._worker = threading.Thread(target=self._loop, daemon=True)
         self._worker.start()
@@ -283,7 +295,43 @@ class StrongholdBridgeApp:
             b.pack(side="left", padx=(6, 0))
             self.tab_btns.append(b)
 
+    def _check_update_bg(self):
+        info = check_for_update(self.cfg.cloud_server_url or TELEMETRY_SERVER_URL, APP_VERSION)
+        if info:
+            self.ui_queue.put(("update_available", info))
+
+    def _telemetry_state(self) -> tuple[str, bool, str, int]:
+        mode = "cloud" if self.client.cloud_mode else "local"
+        return (mode, bool(self.director.music_started), self.director.current_civ, int(self.director.current_age))
+
     def _build_tabs(self):
+        self.update_bar = tk.Frame(self.r, bg="#2c2416", highlightbackground=GOLD, highlightthickness=1, padx=14, pady=6)
+        self.update_lbl = tk.Label(
+            self.update_bar,
+            text="",
+            bg="#2c2416",
+            fg=GOLD,
+            font=(FONT, -12, "bold"),
+            cursor="hand2",
+            anchor="w",
+        )
+        self.update_lbl.pack(side="left", fill="x", expand=True)
+        self._update_url = "https://github.com/yulisukida/StrongholdOpus/releases/latest"
+        self.update_lbl.bind("<Button-1>", lambda _e: webbrowser.open(self._update_url))
+        tk.Button(
+            self.update_bar,
+            text="×",
+            command=self.update_bar.pack_forget,
+            bg="#2c2416",
+            fg=MUTED,
+            activebackground="#2c2416",
+            activeforeground=TEXT,
+            relief="flat",
+            bd=0,
+            font=(FONT, -13, "bold"),
+            cursor="hand2",
+        ).pack(side="right")
+
         self.body = tk.Frame(self.r, bg=BG)
         self.body.pack(fill="both", expand=True, padx=20, pady=(0, 14))
         for _ in range(4):
@@ -951,6 +999,13 @@ class StrongholdBridgeApp:
                         self._log(line)
                 except Exception as exc:
                     self._log(f"执行失败: {exc}")
+            elif kind == "update_available":
+                self._update_url = payload.get("release_url") or self._update_url
+                latest = payload.get("latest_version", "")
+                self.update_lbl.configure(
+                    text=f"🔔 发现新版本 v{latest}（当前 v{APP_VERSION}）— 点击前往 GitHub Releases 下载更新"
+                )
+                self.update_bar.pack(fill="x", padx=20, pady=(0, 8), before=self.body)
             elif kind == "snap":
                 s = payload
                 phase_txt = {"prep": "准备阶段", "ready_wait": "已准备 (局势紧张)", "battle": "战斗阶段"}.get(s.confirmed_phase, "未在对局")
@@ -971,6 +1026,7 @@ class StrongholdBridgeApp:
 
     def close(self):
         self.stop_event.set()
+        self.telemetry.stop_and_flush()
         self.remote_player.stop()
         self.client.close_cloud_session()
         self.ingest.stop()

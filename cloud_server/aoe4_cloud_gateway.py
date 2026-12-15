@@ -11,6 +11,10 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.parse
+import urllib.request
+
+from telemetry_store import TelemetryStore
 
 BASE_DIR = Path("/srv/minecraft-data/aoe4_music")
 WORKER_SCRIPT = Path(__file__).resolve().parent / "slot_worker.py"
@@ -235,6 +239,45 @@ class GatewayManager:
 
 
 MANAGER = GatewayManager()
+TELEMETRY = TelemetryStore(BASE_DIR / "telemetry.db")
+_VER_CACHE: dict = {"ts": 0.0, "data": None}
+_VER_LOCK = threading.Lock()
+GITHUB_LATEST_API = "https://api.github.com/repos/yulisukida/StrongholdOpus/releases/latest"
+FALLBACK_VERSION = "1.2.0"
+FALLBACK_RELEASE_URL = "https://github.com/yulisukida/StrongholdOpus/releases/latest"
+
+
+def _get_latest_version_info() -> dict:
+    now = time.monotonic()
+    with _VER_LOCK:
+        if _VER_CACHE["data"] is not None and (now - _VER_CACHE["ts"]) < 600.0:
+            return _VER_CACHE["data"]
+    info = {
+        "ok": True,
+        "latest_version": FALLBACK_VERSION,
+        "release_url": FALLBACK_RELEASE_URL,
+        "notes": "",
+    }
+    try:
+        req = urllib.request.Request(
+            GITHUB_LATEST_API,
+            headers={"User-Agent": "StrongholdOpus-Gateway", "Accept": "application/vnd.github+json"},
+        )
+        with urllib.request.urlopen(req, timeout=4.0) as resp:
+            gh = json.loads(resp.read().decode("utf-8", "ignore"))
+        tag = str(gh.get("tag_name") or "").lstrip("vV").strip()
+        if tag:
+            info["latest_version"] = tag
+        if gh.get("html_url"):
+            info["release_url"] = str(gh["html_url"])
+        if gh.get("name"):
+            info["notes"] = str(gh["name"])
+    except Exception:
+        pass
+    with _VER_LOCK:
+        _VER_CACHE["ts"] = now
+        _VER_CACHE["data"] = info
+    return info
 
 
 class GatewayHandler(BaseHTTPRequestHandler):
@@ -253,8 +296,29 @@ class GatewayHandler(BaseHTTPRequestHandler):
         self.close_connection = True
         self.wfile.write(data)
 
+    def _client_ip(self) -> str:
+        xff = self.headers.get("X-Forwarded-For", "").strip()
+        if xff:
+            return xff.split(",")[0].strip()
+        return self.client_address[0]
+
+    def _send_bytes(self, code: int, content_type: str, data: bytes, extra_headers: dict | None = None):
+        self.send_response(code)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(data)))
+        if extra_headers:
+            for k, v in extra_headers.items():
+                self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(data)
+
     def do_GET(self):
-        if self.path == "/api/health":
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+        qs = urllib.parse.parse_qs(parsed.query)
+        date_arg = (qs.get("date") or [None])[0]
+
+        if path == "/api/health":
             self._send_json(
                 200,
                 {
@@ -267,7 +331,30 @@ class GatewayHandler(BaseHTTPRequestHandler):
             )
             return
 
-        parts = self.path.strip("/").split("/")
+        if path == "/api/version":
+            self._send_json(200, _get_latest_version_info())
+            return
+
+        if path == "/stats":
+            self._send_bytes(200, "text/html; charset=utf-8", TELEMETRY.render_daily_html(date_arg))
+            return
+
+        if path == "/api/stats/daily.json":
+            self._send_json(200, TELEMETRY.daily_summary(date_arg))
+            return
+
+        if path == "/api/stats/daily.csv":
+            csv_bytes = TELEMETRY.render_daily_csv(date_arg)
+            fname = f"stronghold_stats_{date_arg or 'today'}.csv"
+            self._send_bytes(
+                200,
+                "text/csv; charset=utf-8",
+                csv_bytes,
+                {"Content-Disposition": f'attachment; filename="{fname}"'},
+            )
+            return
+
+        parts = path.strip("/").split("/")
         if len(parts) == 4 and parts[0] == "api" and parts[1] == "s":
             sid, action = parts[2], parts[3]
             slot = MANAGER.get_slot(sid)
@@ -286,6 +373,24 @@ class GatewayHandler(BaseHTTPRequestHandler):
         self._send_json(404, {"ok": False, "error": "not found"})
 
     def do_POST(self):
+        if self.path in ("/api/telemetry/heartbeat", "/api/telemetry/end"):
+            n = int(self.headers.get("Content-Length", "0") or "0")
+            raw = self.rfile.read(n) if n > 0 else b"{}"
+            try:
+                j = json.loads(raw.decode("utf-8", "ignore"))
+                TELEMETRY.record_heartbeat(
+                    ip=self._client_ip(),
+                    client_id=str(j.get("client_id") or "anon"),
+                    mode=str(j.get("mode") or "local"),
+                    version=str(j.get("version") or "unknown"),
+                    playing=bool(j.get("playing", False)),
+                    delta_sec=int(j.get("delta_sec", 0) or 0),
+                )
+                self._send_json(200, {"ok": True})
+            except Exception as exc:
+                self._send_json(400, {"ok": False, "error": str(exc)})
+            return
+
         if self.path == "/api/session/create":
             ok, res = MANAGER.create_session(client_ip=self.client_address[0])
             self._send_json(200 if ok else 503, res)

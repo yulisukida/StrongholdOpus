@@ -3,7 +3,11 @@
 from dataclasses import asdict, dataclass, field
 import json
 from pathlib import Path
+import secrets
 import sys
+
+APP_VERSION = "1.2.0"
+TELEMETRY_SERVER_URL = "http://35.220.132.245:8780"
 
 FROZEN = getattr(sys, "frozen", False)
 APP_DIR = Path(sys.executable).resolve().parent if FROZEN else Path(__file__).resolve().parent.parent
@@ -110,6 +114,7 @@ class BridgeConfig:
     # Built-in AoE4 engine & audio
     engine_mode: str = "local"
     cloud_server_url: str = "http://35.220.132.245:8780"
+    client_id: str = ""
     audio_dir: str = ""
     wrapper_exe: str = ""
     auto_start_engine: bool = True
@@ -157,8 +162,14 @@ class BridgeConfig:
                 cfg.boss_rounds = [int(x) for x in v]
             else:
                 setattr(cfg, k, v)
-        if cfg.default_civ not in AOE4_CIVS:
+        if cfg.default_civ != "random" and cfg.default_civ not in AOE4_CIVS:
             cfg.default_civ = "english"
+        if not cfg.client_id:
+            cfg.client_id = secrets.token_hex(8)
+            try:
+                cfg.save(target)
+            except OSError:
+                pass
         loaded_ver = int(raw.get("config_version", 1))
         if loaded_ver < 2:
             if cfg.regions.get("factions") == [0, 110, 260, 460]:

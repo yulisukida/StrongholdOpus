@@ -156,9 +156,10 @@ def test_state_machine_rules():
     dr = StrongholdDirector(cfg_rand)
     assert dr.current_civ in ("english", "chinese", "french", "hre", "mongols", "rus", "abbasid", "sultanate", "ottoman", "malian", "byzantine", "japanese", "jin", "scots", "viking")
     dr.update(Observation(1.0, True, "prep", 1, 1, {}, ready_visible=True))
-    cfg_rand.default_civ = "japanese"
+    new_def = "japanese" if dr.current_civ != "japanese" else "byzantine"
+    cfg_rand.default_civ = new_def
     acts_def = dr.apply_mapping_change()
-    assert len(acts_def) == 1 and acts_def[0].kind == "start_civ" and acts_def[0].detail["civ"] == "japanese"
+    assert len(acts_def) == 1 and acts_def[0].kind == "start_civ" and acts_def[0].detail["civ"] == new_def
     dr.update(Observation(2.0, True, "prep", 1, 1, {"炎": 4}, ready_visible=True))
     assert dr.current_civ == "chinese"
     cfg_rand.faction_map["炎"] = "byzantine"
