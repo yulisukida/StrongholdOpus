@@ -47,6 +47,7 @@ def execute_actions(
     client: AoE4PlayerClient, actions: list[DirectorAction]
 ) -> list[str]:
     logs = []
+    combat_sent = False
     for act in actions:
         d = act.detail
         if act.kind == "start_civ":
@@ -59,6 +60,8 @@ def execute_actions(
             )
             logs.append(f"切换文明 → {AOE4_CIVS[d['civ']][0]} (时代 {d['age']})")
         elif act.kind == "advance_age":
+            if combat_sent:
+                time.sleep(0.06)
             client.advance_age(
                 d["civ"],
                 d["from_age"],
@@ -69,9 +72,11 @@ def execute_actions(
             )
             logs.append(f"时代演进 → 时代 {d['from_age']} → {d['to_age']}")
         elif act.kind == "set_layer":
+            combat_sent = True
             res = client.set_layer(d["civ"], d["age"], d["playlist"], d["layer"])
             logs.append(f"音乐分层 → {LAYER_NAMES.get(res, res)}")
         elif act.kind == "set_intensity":
+            combat_sent = True
             client.set_intensity(d["value"])
             logs.append(f"战斗强度 → {int(round(d['value']))}")
         elif act.kind == "stop":
@@ -139,6 +144,7 @@ class StrongholdBridgeApp:
         self.remote_player = RemoteAudioPlayer()
         self.remote_player.set_volume(self.cfg.volume)
         self.director = StrongholdDirector(self.cfg)
+        self._director_lock = threading.Lock()
         self.capturer = WindowCapturer()
         self.recognizer = MaaStrongholdRecognizer(self.cfg)
         self.recorder = DebugDrawRecorder(self.cfg.max_debug_frames)
@@ -459,8 +465,13 @@ class StrongholdBridgeApp:
         foot = tk.Frame(box, bg=PANEL)
         foot.pack(fill="x", pady=(18, 0))
         self._lbl(foot, "默认初始文明", 12, MUTED).pack(side="left", padx=(0, 8))
-        self.def_civ_var = tk.StringVar(value=self._civ_key_to_label[self.cfg.default_civ])
-        ttk.Combobox(foot, textvariable=self.def_civ_var, values=civ_labels, state="readonly", style="Dark.TCombobox", width=24).pack(side="left")
+        def_civ_labels = ["随机 (Random)"] + civ_labels
+        self._def_label_to_key = {"随机 (Random)": "random", **self._civ_label_to_key}
+        self._def_key_to_label = {"random": "随机 (Random)", **self._civ_key_to_label}
+        self.def_civ_var = tk.StringVar(
+            value=self._def_key_to_label.get(self.cfg.default_civ, self._civ_key_to_label["english"])
+        )
+        ttk.Combobox(foot, textvariable=self.def_civ_var, values=def_civ_labels, state="readonly", style="Dark.TCombobox", width=24).pack(side="left")
         self._btn(foot, "保存并生效", self._save_mapping, 12, primary=True).pack(side="right", padx=(8, 0))
         self._btn(foot, "恢复默认映射", self._reset_mapping, 12).pack(side="right")
 
@@ -709,7 +720,8 @@ class StrongholdBridgeApp:
         self._log("联动已开启" if self.running_bridge else "联动已暂停")
 
     def _reset_match(self):
-        acts = self.director.reset_match(stop_music=True)
+        with self._director_lock:
+            acts = self.director.reset_match(stop_music=True)
         self.ui_queue.put(("actions", acts))
         self._log("已重置本局状态")
 
@@ -744,14 +756,29 @@ class StrongholdBridgeApp:
     def _save_mapping(self):
         for f, var in self.map_vars.items():
             self.cfg.faction_map[f] = self._civ_label_to_key[var.get()]
-        self.cfg.default_civ = self._civ_label_to_key[self.def_civ_var.get()]
+        self.cfg.default_civ = self._def_label_to_key.get(self.def_civ_var.get(), "english")
         self.cfg.save()
-        self._log("阵营映射已保存并生效")
+        with self._director_lock:
+            acts = self.director.apply_mapping_change()
+            snap = self.director.snapshot()
+        self.ui_queue.put(("snap", snap))
+        if acts:
+            self._log("阵营映射已保存，立即切换当前配乐")
+            threading.Thread(target=self._run_actions_async, args=(acts,), daemon=True).start()
+        else:
+            self._log("阵营映射已保存并生效")
+
+    def _run_actions_async(self, acts: list[DirectorAction]):
+        try:
+            for line in execute_actions(self.client, acts):
+                self.ui_queue.put(("log", line))
+        except Exception as exc:
+            self.ui_queue.put(("log", f"立即切歌失败: {exc}"))
 
     def _reset_mapping(self):
         for f, var in self.map_vars.items():
             var.set(self._civ_key_to_label[DEFAULT_FACTION_MAP[f]])
-        self.def_civ_var.set(self._civ_key_to_label["english"])
+        self.def_civ_var.set(self._def_key_to_label["english"])
 
     def _save_curve(self):
         try:
@@ -857,7 +884,9 @@ class StrongholdBridgeApp:
                     obs = self.obs_queue.get_nowait()
                 except queue.Empty:
                     break
-                acts = self.director.update(obs)
+                with self._director_lock:
+                    acts = self.director.update(obs)
+                    snap = self.director.snapshot()
                 if acts:
                     all_acts.extend(acts)
                     try:
@@ -866,7 +895,7 @@ class StrongholdBridgeApp:
                             self.ui_queue.put(("log", line))
                     except Exception as exc:
                         self.ui_queue.put(("log", f"发送失败: {exc}"))
-                self.ui_queue.put(("snap", self.director.snapshot()))
+                self.ui_queue.put(("snap", snap))
 
             if latest_report is not None and self.cfg.save_draw:
                 if all_acts or (now - self._last_save_draw_at >= self.cfg.save_draw_interval_sec):

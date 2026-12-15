@@ -1,9 +1,10 @@
 """State machine, smoothing, and music director for Stronghold Protocol."""
 
 from dataclasses import dataclass, field
+import random
 import time
 
-from .config import BridgeConfig
+from .config import AOE4_CIVS, BridgeConfig
 
 _LAYER_ORDER = {"exp": 0, "tens": 1, "tens_comb": 2, "tens_comb_rare": 3}
 
@@ -13,9 +14,7 @@ def age_for_round(round_num: int) -> int:
         return 1
     if round_num <= 7:
         return 2
-    if round_num <= 11:
-        return 3
-    return 4
+    return 3
 
 
 def age_for_shop(shop_level: int) -> int:
@@ -88,13 +87,22 @@ class StrongholdDirector:
         self.cfg = cfg
         self.reset_state()
 
+    def _resolve_default_civ(self, exclude: str | None = None) -> str:
+        dc = self.cfg.default_civ
+        if dc == "random":
+            pool = [k for k in AOE4_CIVS if k != exclude] or list(AOE4_CIVS)
+            return random.choice(pool)
+        if dc in AOE4_CIVS:
+            return dc
+        return "english"
+
     def reset_state(self) -> None:
         self.in_match = False
         self.music_started = False
         self.confirmed_phase: str | None = None
         self.confirmed_round: int = 1
         self.confirmed_shop_level: int = 1
-        self.current_civ: str = self.cfg.default_civ
+        self.current_civ: str = self._resolve_default_civ()
         self.current_age: int = 1
         self.current_playlist: int = self.cfg.default_playlist
         self.current_layer: str = "exp"
@@ -264,6 +272,45 @@ class StrongholdDirector:
             return target_civ
         return None
 
+    def apply_mapping_change(self) -> list[DirectorAction]:
+        valid = {
+            f: int(c)
+            for f, c in self.last_factions.items()
+            if f in self.cfg.faction_map and int(c) > 0
+        }
+        if valid:
+            max_c = max(valid.values())
+            leaders = [f for f, c in valid.items() if c == max_c]
+            mapped = [self.cfg.faction_map[f] for f in leaders]
+            if len(leaders) == 1:
+                target_civ = mapped[0]
+            elif self.current_civ in mapped:
+                target_civ = self.current_civ
+            else:
+                target_civ = mapped[0]
+        else:
+            target_civ = self._resolve_default_civ(
+                exclude=self.current_civ if self.cfg.default_civ == "random" else None
+            )
+
+        if target_civ != self.current_civ:
+            self.current_civ = target_civ
+            self._pending_civ = (None, 0)
+            if self.music_started:
+                return [
+                    DirectorAction(
+                        "start_civ",
+                        {
+                            "civ": self.current_civ,
+                            "age": self.current_age,
+                            "layer": self.current_layer,
+                            "intensity": self.current_intensity,
+                            "playlist": self.cfg.default_playlist,
+                        },
+                    )
+                ]
+        return []
+
     def _target_layer_for_intensity(self, intensity: float, now: float) -> str:
         t_tens = float(self.cfg.tens_threshold)
         t_comb = float(self.cfg.comb_threshold)
@@ -351,7 +398,9 @@ class StrongholdDirector:
 
         # 4. Auto-start music if not started yet
         if not self.music_started and self.cfg.auto_start_on_match:
-            initial_civ = self._pick_faction_civ(obs.factions) or self.cfg.default_civ
+            initial_civ = self._pick_faction_civ(obs.factions) or self.current_civ
+            if initial_civ not in AOE4_CIVS:
+                initial_civ = self._resolve_default_civ()
             self.current_civ = initial_civ
             self.current_age = max(
                 1,
@@ -396,7 +445,7 @@ class StrongholdDirector:
                     )
                 )
 
-        # 6. Age progression (monotonic within match)
+        # 6. Age progression (monotonic within match; Round 15 Boss Age 4 triggers in-combat below)
         boss_now = (
             self.confirmed_phase == "battle"
             and (self.confirmed_round in self.cfg.boss_rounds or obs.boss_detected)
@@ -406,7 +455,6 @@ class StrongholdDirector:
             self.current_age,
             age_for_round(self.confirmed_round),
             age_for_shop(self.confirmed_shop_level),
-            4 if boss_now else 1,
         )
         if target_age > self.current_age:
             from_age = self.current_age
@@ -543,5 +591,23 @@ class StrongholdDirector:
                 self.current_intensity = target_int
                 self._last_rtpc_sent_at = now
                 actions.append(DirectorAction("set_intensity", {"value": round(target_int, 1)}))
+
+            # Round 15 Final Boss in-combat Age-Up easter egg (only if not already Age 4 via Shop Lv.6)
+            if self.confirmed_round >= 15 and obs.enemy_count is not None and self.current_age < 4:
+                from_age = self.current_age
+                self.current_age = 4
+                actions.append(
+                    DirectorAction(
+                        "advance_age",
+                        {
+                            "civ": self.current_civ,
+                            "from_age": from_age,
+                            "to_age": 4,
+                            "layer": self.current_layer,
+                            "intensity": self.current_intensity,
+                            "playlist": self.cfg.default_playlist,
+                        },
+                    )
+                )
 
         return actions

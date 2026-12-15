@@ -48,7 +48,7 @@ def test_config_and_mapping():
 
 
 def test_state_machine_rules():
-    assert [age_for_round(r) for r in (1, 3, 4, 7, 8, 11, 12, 15)] == [1, 1, 2, 2, 3, 3, 4, 4]
+    assert [age_for_round(r) for r in (1, 3, 4, 7, 8, 11, 12, 15)] == [1, 1, 2, 2, 3, 3, 3, 3]
     assert [age_for_shop(s) for s in (1, 2, 3, 4, 5, 6)] == [1, 1, 2, 2, 3, 4]
 
     cfg = BridgeConfig(
@@ -112,34 +112,58 @@ def test_state_machine_rules():
     assert d.current_layer == "exp"
     assert d.current_intensity == 0.0
 
-    # 8. Boss round 14 battle forces Age 4 + tens_comb_rare + 10000 regardless of enemy_count=0
+    # 8. Boss round 14 battle maxes combat (tens_comb_rare + 10000) while staying Age 3 (unless Shop 6)
     for t in (12.0, 12.5, 13.0):
         d.update(Observation(t, True, "battle", 14, None, None, enemy_count=0))
     assert d.confirmed_round == 14
     assert d.boss_active is True
-    assert d.current_age == 4
+    assert d.current_age == 3
     assert d.current_layer == "tens_comb_rare"
     assert d.current_intensity == 10000.0
     # Permanent HUD watermark (phase=None, source='maafw_hud') during battle must NOT drop to exp
-    d.update(Observation(11.9, True, None, source="maafw_hud"))
+    d.update(Observation(13.2, True, None, source="maafw_hud"))
     assert d.confirmed_phase == "battle"
     assert d.current_layer == "tens_comb_rare"
 
-    # 8. Out-of-match occlusion preserves state
-    assert d.update(Observation(8.5, False)) == []
-    assert d.confirmed_round == 14
-    # 8b. Boss detected via HUD (even when round_num is None) forces Age 4 + tens_comb_rare + 10000
-    d.boss_active = False
-    d.current_age = 3
-    d.update(Observation(11.8, True, "battle", None, None, None, enemy_count=105, boss_detected=True))
-    assert d.boss_active is True
+    # 8a. Round 15 Final Boss battle (Age 3, enemy_count visible) maxes combat THEN triggers Age 4 transition
+    d.update(Observation(13.5, True, "prep", 15, 5, {"炎": 4}, ready_visible=True))
+    d.update(Observation(14.0, True, "prep", 15, 5, {"炎": 4}, ready_visible=True))
+    assert d.confirmed_round == 15 and d.current_age == 3
+    acts_r15 = d.update(Observation(14.5, True, "battle", 15, None, None, enemy_count=55))
+    kinds_r15 = [a.kind for a in acts_r15]
+    assert kinds_r15 == ["set_layer", "set_intensity", "advance_age"], f"unexpected order: {kinds_r15}"
+    assert acts_r15[0].detail["layer"] == "tens_comb_rare"
+    assert acts_r15[1].detail["value"] == 10000.0
+    assert acts_r15[2].detail["from_age"] == 3 and acts_r15[2].detail["to_age"] == 4
     assert d.current_age == 4
-    assert d.current_layer == "tens_comb_rare"
-    assert d.current_intensity == 10000.0
-    # Permanent HUD watermark (phase=None, source='maafw_hud') during battle must NOT drop to exp
-    d.update(Observation(11.9, True, None, source="maafw_hud"))
-    assert d.confirmed_phase == "battle"
-    assert d.current_layer == "tens_comb_rare"
+
+    # 8b. Out-of-match occlusion preserves state
+    assert d.update(Observation(15.0, False)) == []
+    assert d.confirmed_round == 15
+
+    # 8c. Shop Lv.6 in prep triggers Age 4 early, so Round 15 Boss does NOT re-trigger advance_age
+    d2 = StrongholdDirector(cfg)
+    d2.update(Observation(1.0, True, "prep", 10, 5, {"炎": 4}, ready_visible=True))
+    d2.update(Observation(1.5, True, "prep", 10, 5, {"炎": 4}, ready_visible=True))
+    d2.update(Observation(2.0, True, "prep", 10, 6, {"炎": 4}, ready_visible=True))
+    assert d2.current_age == 4
+    d2.confirmed_round = 15
+    acts_r15_early = d2.update(Observation(2.5, True, "battle", 15, None, None, enemy_count=40))
+    assert all(a.kind != "advance_age" for a in acts_r15_early)
+
+    # 8d. Random default civ & instant apply_mapping_change() mid-match
+    cfg_rand = BridgeConfig(default_civ="random", phase_confirm_frames=1, faction_confirm_frames=1)
+    dr = StrongholdDirector(cfg_rand)
+    assert dr.current_civ in ("english", "chinese", "french", "hre", "mongols", "rus", "abbasid", "sultanate", "ottoman", "malian", "byzantine", "japanese", "jin", "scots", "viking")
+    dr.update(Observation(1.0, True, "prep", 1, 1, {}, ready_visible=True))
+    cfg_rand.default_civ = "japanese"
+    acts_def = dr.apply_mapping_change()
+    assert len(acts_def) == 1 and acts_def[0].kind == "start_civ" and acts_def[0].detail["civ"] == "japanese"
+    dr.update(Observation(2.0, True, "prep", 1, 1, {"炎": 4}, ready_visible=True))
+    assert dr.current_civ == "chinese"
+    cfg_rand.faction_map["炎"] = "byzantine"
+    acts_fac = dr.apply_mapping_change()
+    assert len(acts_fac) == 1 and acts_fac[0].kind == "start_civ" and acts_fac[0].detail["civ"] == "byzantine"
 
     # 9. Spectating / overlay (ready_visible=False) does NOT switch civ, and battle '7'->'1' OCR misread does NOT reset match
     d.confirmed_round = 7
