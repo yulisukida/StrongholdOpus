@@ -13,7 +13,7 @@ import tkinter as tk
 import cv2
 import numpy as np
 
-from stronghold_bridge.config import BridgeConfig, DEFAULT_FACTION_MAP
+from stronghold_bridge.config import BridgeConfig, DEFAULT_AGE_RULES, DEFAULT_FACTION_MAP
 from stronghold_bridge.engine_manager import AoE4EngineManager
 from stronghold_bridge.gui import StrongholdBridgeApp
 from stronghold_bridge.ingest_server import IngestServer
@@ -37,18 +37,23 @@ from stronghold_bridge.state_machine import (
 def test_config_and_mapping():
     cfg = BridgeConfig()
     assert cfg.faction_map == DEFAULT_FACTION_MAP
+    assert cfg.age_rules == DEFAULT_AGE_RULES
+    assert cfg.age_rules["3"] == {"round": 9, "on_battle": True, "shop_level": 5}
     with tempfile.TemporaryDirectory() as tmp:
         p = Path(tmp) / "cfg.json"
         cfg.faction_map["炎"] = "byzantine"
+        cfg.age_rules["3"] = {"round": 8, "on_battle": False, "shop_level": 5}
         cfg.save(p)
         loaded = BridgeConfig.load(p)
         assert loaded.faction_map["炎"] == "byzantine"
         assert loaded.faction_map["乌萨斯"] == "rus"
+        assert loaded.age_rules["3"] == {"round": 8, "on_battle": False, "shop_level": 5}
     print("PASS: config & mapping")
 
 
 def test_state_machine_rules():
-    assert [age_for_round(r) for r in (1, 3, 4, 7, 8, 11, 12, 15)] == [1, 1, 2, 2, 3, 3, 3, 3]
+    assert [age_for_round(r, include_battle=False) for r in (1, 3, 4, 7, 8, 9, 12, 15)] == [1, 1, 2, 2, 2, 2, 2, 2]
+    assert [age_for_round(r, include_battle=True) for r in (1, 3, 4, 7, 8, 9, 14, 15)] == [1, 1, 2, 2, 2, 3, 3, 4]
     assert [age_for_shop(s) for s in (1, 2, 3, 4, 5, 6)] == [1, 1, 2, 2, 3, 4]
 
     cfg = BridgeConfig(
@@ -112,6 +117,16 @@ def test_state_machine_rules():
     assert d.current_layer == "exp"
     assert d.current_intensity == 0.0
 
+    # 7b. Default Age 3 rule: Round 8 & Round 9 prep (Shop Lv.4) stay Age 2; Round 9 battle triggers Age 2 -> 3
+    for r_num, t in ((4, 11.6), (6, 11.7), (8, 11.8), (9, 11.9)):
+        d.update(Observation(t, True, "prep", r_num, 4, {"炎": 4}, ready_visible=True))
+        d.update(Observation(t + 0.05, True, "prep", r_num, 4, {"炎": 4}, ready_visible=True))
+    assert d.confirmed_round == 9 and d.current_age == 2
+    acts_r9 = d.update(Observation(11.98, True, "battle", 9, None, None, enemy_count=12))
+    assert [a.kind for a in acts_r9] == ["set_layer", "set_intensity", "advance_age"]
+    assert acts_r9[2].detail["from_age"] == 2 and acts_r9[2].detail["to_age"] == 3
+    assert d.current_age == 3
+
     # 8. Boss round 14 battle maxes combat (tens_comb_rare + 10000) while staying Age 3 (unless Shop 6)
     for t in (12.0, 12.5, 13.0):
         d.update(Observation(t, True, "battle", 14, None, None, enemy_count=0))
@@ -165,6 +180,25 @@ def test_state_machine_rules():
     cfg_rand.faction_map["炎"] = "byzantine"
     acts_fac = dr.apply_mapping_change()
     assert len(acts_fac) == 1 and acts_fac[0].kind == "start_civ" and acts_fac[0].detail["civ"] == "byzantine"
+
+    # 8e. Custom age_rules: Age 2 on_battle=True, Age 3 on_battle=False at Round 8, and 0=disabled
+    cfg_cust = BridgeConfig(
+        phase_confirm_frames=1,
+        round_confirm_frames=1,
+        new_match_confirm_frames=1,
+        shop_level_confirm_frames=1,
+        faction_confirm_frames=1,
+    )
+    cfg_cust.age_rules["2"] = {"round": 4, "on_battle": True, "shop_level": 0}
+    cfg_cust.age_rules["3"] = {"round": 8, "on_battle": False, "shop_level": 5}
+    dc = StrongholdDirector(cfg_cust)
+    dc.update(Observation(1.0, True, "prep", 4, 3, {"炎": 4}, ready_visible=True))
+    assert dc.current_age == 1  # shop_level=0 disabled & Round 4 is on_battle=True
+    acts_c2 = dc.update(Observation(1.5, True, "battle", 4, None, None, enemy_count=6))
+    assert any(a.kind == "advance_age" and a.detail["from_age"] == 1 and a.detail["to_age"] == 2 for a in acts_c2)
+    dc.update(Observation(2.0, True, "prep", 6, 3, {"炎": 4}, ready_visible=True))
+    dc.update(Observation(2.5, True, "prep", 8, 3, {"炎": 4}, ready_visible=True))
+    assert dc.current_age == 3  # Round 8 on_battle=False triggers in prep
 
     # 9. Spectating / overlay (ready_visible=False) does NOT switch civ, and battle '7'->'1' OCR misread does NOT reset match
     d.confirmed_round = 7
@@ -282,6 +316,8 @@ def test_ingest_and_gui():
             app.select_tab(i)
             root.update()
         app._send_sim()
+        app._refresh_age_rule_summaries()
+        assert "3" in app.age_rule_vars
         time.sleep(0.2)
         root.update()
     finally:

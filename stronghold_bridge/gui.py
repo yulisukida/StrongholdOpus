@@ -11,7 +11,17 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 import webbrowser
 
-from .config import AOE4_CIVS, APP_VERSION, BUNDLE_DIR, BridgeConfig, DEFAULT_FACTION_MAP, FACTIONS, TELEMETRY_SERVER_URL
+from .config import (
+    AOE4_CIVS,
+    APP_VERSION,
+    BUNDLE_DIR,
+    BridgeConfig,
+    DEFAULT_AGE_RULES,
+    DEFAULT_FACTION_MAP,
+    FACTIONS,
+    TELEMETRY_SERVER_URL,
+    normalize_age_rules,
+)
 from .engine_manager import AoE4EngineManager, normalize_audio_dir
 from .ingest_server import IngestServer
 from .maa_engine import DEBUG_ROOT, DebugDrawRecorder, MaaStrongholdRecognizer, imread_unicode
@@ -290,7 +300,7 @@ class StrongholdBridgeApp:
         tab_bar.pack(side="right")
         self.tab_btns = []
         self.tab_frames = []
-        for idx, name in enumerate(["实时联动", "阵营映射", "曲线与防抖", "MaaFW与Debug"]):
+        for idx, name in enumerate(["实时联动", "阵营与时代", "曲线与防抖", "MaaFW与Debug"]):
             b = self._btn(tab_bar, name, lambda i=idx: self.select_tab(i), 12)
             b.pack(side="left", padx=(6, 0))
             self.tab_btns.append(b)
@@ -487,9 +497,9 @@ class StrongholdBridgeApp:
 
     def _build_tab_mapping(self):
         p = self.tab_frames[1]
-        box = tk.Frame(p, bg=PANEL, padx=16, pady=14)
-        box.pack(fill="both", expand=True)
-        self._lbl(box, "10 大阵营 → 帝国时代 IV 文明映射（仅在准备阶段生效，打平保持当前文明）", 13, GOLD, True).pack(fill="x", pady=(0, 10))
+        box = tk.Frame(p, bg=PANEL, padx=16, pady=12)
+        box.pack(fill="x", pady=(0, 10))
+        self._lbl(box, "10 大阵营 → 帝国时代 IV 文明映射（仅在准备阶段生效，打平保持当前文明）", 13, GOLD, True).pack(fill="x", pady=(0, 8))
 
         grid = tk.Frame(box, bg=PANEL)
         grid.pack(fill="x")
@@ -502,16 +512,16 @@ class StrongholdBridgeApp:
 
         self.map_vars: dict[str, tk.StringVar] = {}
         for idx, faction in enumerate(FACTIONS):
-            row = tk.Frame(grid, bg=PANEL, pady=6)
+            row = tk.Frame(grid, bg=PANEL, pady=4)
             row.grid(row=idx % 5, column=idx // 5, sticky="ew", padx=12)
-            self._lbl(row, faction, 13, TEXT, True, width=10).pack(side="left")
+            self._lbl(row, faction, 12, TEXT, True, width=10).pack(side="left")
             var = tk.StringVar(value=self._civ_key_to_label[self.cfg.faction_map[faction]])
             cb = ttk.Combobox(row, textvariable=var, values=civ_labels, state="readonly", style="Dark.TCombobox")
             cb.pack(side="left", fill="x", expand=True)
             self.map_vars[faction] = var
 
         foot = tk.Frame(box, bg=PANEL)
-        foot.pack(fill="x", pady=(18, 0))
+        foot.pack(fill="x", pady=(10, 0))
         self._lbl(foot, "默认初始文明", 12, MUTED).pack(side="left", padx=(0, 8))
         def_civ_labels = ["随机 (Random)"] + civ_labels
         self._def_label_to_key = {"随机 (Random)": "random", **self._civ_label_to_key}
@@ -520,8 +530,79 @@ class StrongholdBridgeApp:
             value=self._def_key_to_label.get(self.cfg.default_civ, self._civ_key_to_label["english"])
         )
         ttk.Combobox(foot, textvariable=self.def_civ_var, values=def_civ_labels, state="readonly", style="Dark.TCombobox", width=24).pack(side="left")
-        self._btn(foot, "保存并生效", self._save_mapping, 12, primary=True).pack(side="right", padx=(8, 0))
-        self._btn(foot, "恢复默认映射", self._reset_mapping, 12).pack(side="right")
+        self._btn(foot, "保存并生效", self._save_mapping, 11, primary=True).pack(side="right", padx=(8, 0))
+        self._btn(foot, "恢复默认映射", self._reset_mapping, 11).pack(side="right")
+
+        age_box = tk.Frame(p, bg=PANEL, padx=16, pady=12)
+        age_box.pack(fill="both", expand=True)
+        self._lbl(age_box, "时代演进规则（回合 / 战斗上本 / 商店等级自定义，单局只升不降）", 13, GOLD, True).pack(fill="x", pady=(0, 8))
+
+        age_grid = tk.Frame(age_box, bg=PANEL)
+        age_grid.pack(fill="x")
+        age_grid.columnconfigure(0, weight=2)
+        age_grid.columnconfigure(1, weight=1)
+        age_grid.columnconfigure(2, weight=2)
+        age_grid.columnconfigure(3, weight=1)
+        age_grid.columnconfigure(4, weight=3)
+
+        headers = ["时代", "触发回合 (0=禁用)", "战斗上本（进战触发升级音乐）", "触发商店等级 (0=禁用)", "当前生效规则"]
+        for col_idx, h_txt in enumerate(headers):
+            self._lbl(age_grid, h_txt, 11, MUTED, True).grid(row=0, column=col_idx, sticky="w", padx=6, pady=(0, 6))
+
+        fixed_cells = ["Ⅰ 黑暗时代 (Age 1)", "第 1 回合起步", "—", "商店 1 级起步", "开局初始时代"]
+        for col_idx, c_txt in enumerate(fixed_cells):
+            self._lbl(age_grid, c_txt, 12, MUTED if col_idx > 0 else TEXT).grid(row=1, column=col_idx, sticky="w", padx=6, pady=4)
+
+        self.age_rule_vars: dict[str, tuple[tk.StringVar, tk.BooleanVar, tk.StringVar, tk.Label]] = {}
+        age_titles = {
+            "2": "Ⅱ 封建时代 (Age 2)",
+            "3": "Ⅲ 城堡时代 (Age 3)",
+            "4": "Ⅳ 帝王时代 (Age 4)",
+        }
+        rules = normalize_age_rules(self.cfg.age_rules)
+        for row_idx, age_key in enumerate(("2", "3", "4"), start=2):
+            rule = rules[age_key]
+            self._lbl(age_grid, age_titles[age_key], 12, TEXT, True).grid(row=row_idx, column=0, sticky="w", padx=6, pady=5)
+
+            r_var = tk.StringVar(value=str(rule["round"]))
+            tk.Spinbox(
+                age_grid, from_=0, to=15, textvariable=r_var, width=5,
+                bg=BUTTON, fg=TEXT, insertbackground=GOLD, bd=0, font=(FONT, -12),
+            ).grid(row=row_idx, column=1, sticky="w", padx=6, pady=5)
+
+            b_var = tk.BooleanVar(value=bool(rule["on_battle"]))
+            tk.Checkbutton(
+                age_grid, text="进入战斗时上本", variable=b_var,
+                command=self._refresh_age_rule_summaries,
+                bg=PANEL, fg=TEXT, selectcolor=BUTTON, activebackground=PANEL, activeforeground=GOLD,
+                font=(FONT, -11),
+            ).grid(row=row_idx, column=2, sticky="w", padx=6, pady=5)
+
+            s_var = tk.StringVar(value=str(rule["shop_level"]))
+            tk.Spinbox(
+                age_grid, from_=0, to=6, textvariable=s_var, width=5,
+                bg=BUTTON, fg=TEXT, insertbackground=GOLD, bd=0, font=(FONT, -12),
+            ).grid(row=row_idx, column=3, sticky="w", padx=6, pady=5)
+
+            sum_lbl = self._lbl(age_grid, "", 11, GREEN)
+            sum_lbl.grid(row=row_idx, column=4, sticky="w", padx=6, pady=5)
+
+            r_var.trace_add("write", lambda *_: self._refresh_age_rule_summaries())
+            s_var.trace_add("write", lambda *_: self._refresh_age_rule_summaries())
+            self.age_rule_vars[age_key] = (r_var, b_var, s_var, sum_lbl)
+
+        self._refresh_age_rule_summaries()
+
+        age_foot = tk.Frame(age_box, bg=PANEL)
+        age_foot.pack(fill="x", pady=(12, 0))
+        self._lbl(
+            age_foot,
+            "勾选“进入战斗时上本”后，到达该回合时等进入作战（敌人计数出现）触发战斗升级音乐；若提前升到对应商店等级则直接升级。",
+            11,
+            MUTED,
+        ).pack(side="left", fill="x", expand=True)
+        self._btn(age_foot, "保存时代规则", self._save_age_rules, 11, primary=True).pack(side="right", padx=(8, 0))
+        self._btn(age_foot, "恢复默认时代规则", self._reset_age_rules, 11).pack(side="right")
 
     def _build_tab_curve(self):
         p = self.tab_frames[2]
@@ -827,6 +908,60 @@ class StrongholdBridgeApp:
         for f, var in self.map_vars.items():
             var.set(self._civ_key_to_label[DEFAULT_FACTION_MAP[f]])
         self.def_civ_var.set(self._def_key_to_label["english"])
+
+    @staticmethod
+    def _format_age_rule_summary(round_val: int, on_battle: bool, shop_val: int) -> str:
+        parts = []
+        if round_val > 0:
+            parts.append(f"第 {round_val} 回合{'进战上本' if on_battle else '立即'}")
+        if shop_val > 0:
+            parts.append(f"商店 {shop_val} 级")
+        return " / ".join(parts) if parts else "已禁用"
+
+    def _refresh_age_rule_summaries(self):
+        if not hasattr(self, "age_rule_vars"):
+            return
+        for _k, (r_var, b_var, s_var, sum_lbl) in self.age_rule_vars.items():
+            try:
+                rv = int(float(r_var.get()))
+                sv = int(float(s_var.get()))
+                sum_lbl.configure(
+                    text=self._format_age_rule_summary(rv, bool(b_var.get()), sv),
+                    fg=GREEN,
+                )
+            except Exception:
+                sum_lbl.configure(text="请输入整数", fg=WARN)
+
+    def _save_age_rules(self):
+        try:
+            parsed: dict[str, dict[str, int | bool]] = {}
+            for age_key, (r_var, b_var, s_var, _lbl) in self.age_rule_vars.items():
+                rv = int(float(r_var.get()))
+                sv = int(float(s_var.get()))
+                if not (0 <= rv <= 15):
+                    raise ValueError(f"时代 {age_key} 触发回合必须在 0 ~ 15 之间")
+                if not (0 <= sv <= 6):
+                    raise ValueError(f"时代 {age_key} 商店等级必须在 0 ~ 6 之间")
+                parsed[age_key] = {
+                    "round": rv,
+                    "on_battle": bool(b_var.get()),
+                    "shop_level": sv,
+                }
+            self.cfg.age_rules = normalize_age_rules(parsed)
+            self.cfg.save()
+            self._refresh_age_rule_summaries()
+            self._log("时代演进规则已保存并生效")
+        except Exception as exc:
+            messagebox.showerror("时代规则错误", str(exc), parent=self.r)
+
+    def _reset_age_rules(self):
+        for age_key, (r_var, b_var, s_var, _lbl) in self.age_rule_vars.items():
+            d = DEFAULT_AGE_RULES[age_key]
+            r_var.set(str(d["round"]))
+            b_var.set(bool(d["on_battle"]))
+            s_var.set(str(d["shop_level"]))
+        self._refresh_age_rule_summaries()
+        self._log("已填入默认时代规则，点击「保存时代规则」生效")
 
     def _save_curve(self):
         try:

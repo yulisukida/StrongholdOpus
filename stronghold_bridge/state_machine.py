@@ -4,27 +4,32 @@ from dataclasses import dataclass, field
 import random
 import time
 
-from .config import AOE4_CIVS, BridgeConfig
+from .config import AOE4_CIVS, BridgeConfig, DEFAULT_AGE_RULES
 
 _LAYER_ORDER = {"exp": 0, "tens": 1, "tens_comb": 2, "tens_comb_rare": 3}
 
 
-def age_for_round(round_num: int) -> int:
-    if round_num <= 3:
-        return 1
-    if round_num <= 7:
-        return 2
-    return 3
+def age_for_round(round_num: int, cfg: BridgeConfig | None = None, *, include_battle: bool = False) -> int:
+    rules = cfg.age_rules if cfg is not None else DEFAULT_AGE_RULES
+    age = 1
+    for a in (2, 3, 4):
+        rule = rules.get(str(a), DEFAULT_AGE_RULES[str(a)])
+        req_r = int(rule.get("round", 0))
+        on_battle = bool(rule.get("on_battle", False))
+        if req_r > 0 and round_num >= req_r and (include_battle or not on_battle):
+            age = a
+    return age
 
 
-def age_for_shop(shop_level: int) -> int:
-    if shop_level <= 2:
-        return 1
-    if shop_level <= 4:
-        return 2
-    if shop_level == 5:
-        return 3
-    return 4
+def age_for_shop(shop_level: int, cfg: BridgeConfig | None = None) -> int:
+    rules = cfg.age_rules if cfg is not None else DEFAULT_AGE_RULES
+    age = 1
+    for a in (2, 3, 4):
+        rule = rules.get(str(a), DEFAULT_AGE_RULES[str(a)])
+        req_s = int(rule.get("shop_level", 0))
+        if req_s > 0 and shop_level >= req_s:
+            age = a
+    return age
 
 
 def enemy_count_to_intensity(count: float, cfg: BridgeConfig) -> float:
@@ -404,8 +409,8 @@ class StrongholdDirector:
             self.current_civ = initial_civ
             self.current_age = max(
                 1,
-                age_for_round(self.confirmed_round),
-                age_for_shop(self.confirmed_shop_level),
+                age_for_round(self.confirmed_round, self.cfg, include_battle=False),
+                age_for_shop(self.confirmed_shop_level, self.cfg),
             )
             self.current_layer = "exp"
             self.current_intensity = 0.0
@@ -445,7 +450,7 @@ class StrongholdDirector:
                     )
                 )
 
-        # 6. Age progression (monotonic within match; Round 15 Boss Age 4 triggers in-combat below)
+        # 6. Age progression (monotonic within match; in-combat age-ups trigger below)
         boss_now = (
             self.confirmed_phase == "battle"
             and (self.confirmed_round in self.cfg.boss_rounds or obs.boss_detected)
@@ -453,8 +458,8 @@ class StrongholdDirector:
         self.boss_active = boss_now
         target_age = max(
             self.current_age,
-            age_for_round(self.confirmed_round),
-            age_for_shop(self.confirmed_shop_level),
+            age_for_round(self.confirmed_round, self.cfg, include_battle=False),
+            age_for_shop(self.confirmed_shop_level, self.cfg),
         )
         if target_age > self.current_age:
             from_age = self.current_age
@@ -592,22 +597,24 @@ class StrongholdDirector:
                 self._last_rtpc_sent_at = now
                 actions.append(DirectorAction("set_intensity", {"value": round(target_int, 1)}))
 
-            # Round 15 Final Boss in-combat Age-Up easter egg (only if not already Age 4 via Shop Lv.6)
-            if self.confirmed_round >= 15 and obs.enemy_count is not None and self.current_age < 4:
-                from_age = self.current_age
-                self.current_age = 4
-                actions.append(
-                    DirectorAction(
-                        "advance_age",
-                        {
-                            "civ": self.current_civ,
-                            "from_age": from_age,
-                            "to_age": 4,
-                            "layer": self.current_layer,
-                            "intensity": self.current_intensity,
-                            "playlist": self.cfg.default_playlist,
-                        },
+            # In-combat Age-Up triggers (e.g. default Round 9 -> Age 3, Round 15 -> Age 4)
+            if obs.enemy_count is not None:
+                battle_age = age_for_round(self.confirmed_round, self.cfg, include_battle=True)
+                if battle_age > self.current_age:
+                    from_age = self.current_age
+                    self.current_age = battle_age
+                    actions.append(
+                        DirectorAction(
+                            "advance_age",
+                            {
+                                "civ": self.current_civ,
+                                "from_age": from_age,
+                                "to_age": battle_age,
+                                "layer": self.current_layer,
+                                "intensity": self.current_intensity,
+                                "playlist": self.cfg.default_playlist,
+                            },
+                        )
                     )
-                )
 
         return actions

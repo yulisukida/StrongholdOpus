@@ -6,7 +6,7 @@ from pathlib import Path
 import secrets
 import sys
 
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.3.0"
 TELEMETRY_SERVER_URL = "http://35.220.132.245:8780"
 
 FROZEN = getattr(sys, "frozen", False)
@@ -40,6 +40,35 @@ DEFAULT_FACTION_MAP = {
     "伊比利亚": "ottoman",
     "阿戈尔": "japanese",
 }
+
+DEFAULT_AGE_RULES = {
+    "2": {"round": 4, "on_battle": False, "shop_level": 3},
+    "3": {"round": 9, "on_battle": True, "shop_level": 5},
+    "4": {"round": 15, "on_battle": True, "shop_level": 6},
+}
+
+
+def normalize_age_rules(raw: dict | None) -> dict[str, dict[str, int | bool]]:
+    out: dict[str, dict[str, int | bool]] = {}
+    src = raw if isinstance(raw, dict) else {}
+    for age_key, defaults in DEFAULT_AGE_RULES.items():
+        item = src.get(age_key)
+        if not isinstance(item, dict):
+            item = {}
+        try:
+            r_val = int(item.get("round", defaults["round"]))
+        except (TypeError, ValueError):
+            r_val = int(defaults["round"])
+        try:
+            s_val = int(item.get("shop_level", defaults["shop_level"]))
+        except (TypeError, ValueError):
+            s_val = int(defaults["shop_level"])
+        out[age_key] = {
+            "round": max(0, min(15, r_val)),
+            "on_battle": bool(item.get("on_battle", defaults["on_battle"])),
+            "shop_level": max(0, min(6, s_val)),
+        }
+    return out
 
 AOE4_CIVS = {
     "english": ("英格兰", "English", "eng"),
@@ -85,6 +114,9 @@ class BridgeConfig:
     auto_start_on_match: bool = True
     default_playlist: int = 1
     boss_rounds: list[int] = field(default_factory=lambda: [14, 15])
+    age_rules: dict[str, dict[str, int | bool]] = field(
+        default_factory=lambda: normalize_age_rules(None)
+    )
 
     # Combat intensity curve & layer thresholds
     enemy_max_for_full_intensity: int = 20
@@ -160,6 +192,8 @@ class BridgeConfig:
                 cfg.regions = merged_reg
             elif k == "boss_rounds" and isinstance(v, list):
                 cfg.boss_rounds = [int(x) for x in v]
+            elif k == "age_rules" and isinstance(v, dict):
+                cfg.age_rules = normalize_age_rules(v)
             else:
                 setattr(cfg, k, v)
         if cfg.default_civ != "random" and cfg.default_civ not in AOE4_CIVS:
